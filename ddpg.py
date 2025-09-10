@@ -1,147 +1,191 @@
-import gym
-import random
-import collections
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import torch.optim as optim
+"""
+DDPG + Pendulum-v1  实时可视化得分
+运行时直接弹窗，紫色散点=原始得分，蓝色粗线=50局平滑
+"""
+import gymnasium as gym, random, collections, numpy as np, torch, torch.nn as nn, torch.nn.functional as F, torch.optim as optim
+import matplotlib.pyplot as plt
+import math, collections
 
-#Hyperparameters
-lr_mu        = 0.0005
-lr_q         = 0.001
-gamma        = 0.99
-batch_size   = 32
-buffer_limit = 50000
-tau          = 0.005 # for target network soft update
+# ---------- 超参 ----------
+lr_mu = 5e-4
+lr_q  = 1e-3
+gamma = 0.99
+batch_size = 32
+buffer_limit = 50_000
+tau = 0.005
+SMOOTH_WIN = 50          # 平滑窗口
+SHOW_PHY_EVERY = 200
+# --------------------------
 
-class ReplayBuffer():
+class ReplayBuffer:
     def __init__(self):
         self.buffer = collections.deque(maxlen=buffer_limit)
-
     def put(self, transition):
         self.buffer.append(transition)
-    
     def sample(self, n):
         mini_batch = random.sample(self.buffer, n)
-        s_lst, a_lst, r_lst, s_prime_lst, done_mask_lst = [], [], [], [], []
-
-        for transition in mini_batch:
-            s, a, r, s_prime, done = transition
-            s_lst.append(s)
-            a_lst.append([a])
-            r_lst.append([r])
-            s_prime_lst.append(s_prime)
-            done_mask = 0.0 if done else 1.0 
-            done_mask_lst.append([done_mask])
-        
-        return torch.tensor(s_lst, dtype=torch.float), torch.tensor(a_lst, dtype=torch.float), \
-                torch.tensor(r_lst, dtype=torch.float), torch.tensor(s_prime_lst, dtype=torch.float), \
-                torch.tensor(done_mask_lst, dtype=torch.float)
-    
+        s, a, r, s_, done = zip(*mini_batch)
+        return (torch.tensor(np.array(s), dtype=torch.float32),
+                torch.tensor(np.array(a), dtype=torch.float32).unsqueeze(1),   # ← 这里
+                torch.tensor(r, dtype=torch.float32).unsqueeze(1),
+                torch.tensor(np.array(s_), dtype=torch.float32),
+                torch.tensor(done, dtype=torch.float32).unsqueeze(1))
     def size(self):
         return len(self.buffer)
 
 class MuNet(nn.Module):
     def __init__(self):
-        super(MuNet, self).__init__()
-        self.fc1 = nn.Linear(3, 128)
-        self.fc2 = nn.Linear(128, 64)
-        self.fc_mu = nn.Linear(64, 1)
-
+        super().__init__()
+        self.fc1 = nn.Linear(3,128)
+        self.fc2 = nn.Linear(128,64)
+        self.fc_mu = nn.Linear(64,1)
     def forward(self, x):
         x = F.relu(self.fc1(x))
         x = F.relu(self.fc2(x))
-        mu = torch.tanh(self.fc_mu(x))*2 # Multipled by 2 because the action space of the Pendulum-v0 is [-2,2]
-        return mu
+        return 2 * torch.tanh(self.fc_mu(x))          # [-2,2]
 
 class QNet(nn.Module):
     def __init__(self):
-        super(QNet, self).__init__()
-        self.fc_s = nn.Linear(3, 64)
+        super().__init__()
+        self.fc_s = nn.Linear(3,64)
         self.fc_a = nn.Linear(1,64)
-        self.fc_q = nn.Linear(128, 32)
+        self.fc_q = nn.Linear(128,32)
         self.fc_out = nn.Linear(32,1)
-
     def forward(self, x, a):
         h1 = F.relu(self.fc_s(x))
         h2 = F.relu(self.fc_a(a))
-        cat = torch.cat([h1,h2], dim=1)
-        q = F.relu(self.fc_q(cat))
-        q = self.fc_out(q)
-        return q
+        cat = torch.cat([h1,h2], 1)
+        return self.fc_out(F.relu(self.fc_q(cat)))
 
 class OrnsteinUhlenbeckNoise:
     def __init__(self, mu):
         self.theta, self.dt, self.sigma = 0.1, 0.01, 0.1
         self.mu = mu
-        self.x_prev = np.zeros_like(self.mu)
-
+        self.x = np.zeros_like(mu)
     def __call__(self):
-        x = self.x_prev + self.theta * (self.mu - self.x_prev) * self.dt + \
-                self.sigma * np.sqrt(self.dt) * np.random.normal(size=self.mu.shape)
-        self.x_prev = x
-        return x
-      
-def train(mu, mu_target, q, q_target, memory, q_optimizer, mu_optimizer):
-    s,a,r,s_prime,done_mask  = memory.sample(batch_size)
-    
-    target = r + gamma * q_target(s_prime, mu_target(s_prime)) * done_mask
-    q_loss = F.smooth_l1_loss(q(s,a), target.detach())
-    q_optimizer.zero_grad()
-    q_loss.backward()
-    q_optimizer.step()
-    
-    mu_loss = -q(s,mu(s)).mean() # That's all for the policy loss.
-    mu_optimizer.zero_grad()
-    mu_loss.backward()
-    mu_optimizer.step()
-    
+        self.x += self.theta*(self.mu - self.x)*self.dt + \
+                  self.sigma*np.sqrt(self.dt)*np.random.normal(size=self.mu.shape)
+        return self.x
+
 def soft_update(net, net_target):
-    for param_target, param in zip(net_target.parameters(), net.parameters()):
-        param_target.data.copy_(param_target.data * (1.0 - tau) + param.data * tau)
-    
+    for p, p_t in zip(net.parameters(), net_target.parameters()):
+        p_t.data.copy_(p_t.data * (1-tau) + p.data * tau)
+
+def train(mu, mu_t, q, q_t, memory, q_opt, mu_opt):
+    s, a, r, s_, done = memory.sample(batch_size)
+    with torch.no_grad():
+        target = r + gamma * q_t(s_, mu_t(s_)) * (1 - done)   
+    q_loss = F.smooth_l1_loss(q(s, a), target)
+    q_opt.zero_grad()
+    q_loss.backward()
+    q_opt.step()
+
+    mu_loss = -q(s, mu(s)).mean()
+    mu_opt.zero_grad()
+    mu_loss.backward()
+    mu_opt.step()
+
+class RenderStub:
+    def __init__(self):
+        self.state_queue = collections.deque(maxlen=1)
+        self.fig, self.ax = plt.subplots(figsize=(3,3))
+        self.ax.set_xlim(-2.2, 2.2); self.ax.set_ylim(-2.2, 2.2)
+        self.ax.set_aspect('equal'); self.ax.grid(True)
+        self.line, = self.ax.plot([], [], 'o-', lw=3, color='tab:red')
+        self.title = self.ax.set_title('Pendulum-v1 实时')
+        plt.ion(); plt.show(block=False)
+
+    def update(self, s):
+        self.state_queue.append(s)
+
+    def refresh(self):
+        if self.state_queue:
+            s = self.state_queue[-1]
+            cos_th, sin_th = s[0], s[1]
+            th = math.atan2(sin_th, cos_th)
+            x, y = sin_th, cos_th
+            self.line.set_data([0, x], [0, y])
+            self.title.set_text(f'θ={th*180/np.pi:+6.1f}°')
+            self.fig.canvas.draw_idle(); self.fig.canvas.flush_events()
+
+    def close(self):
+        plt.close(self.fig)
+
+# ---------------- 训练主循环 ----------------
 def main():
-    env = gym.make('Pendulum-v1', max_episode_steps=200, autoreset=True)
+    env = gym.make('Pendulum-v1', max_episode_steps=200, render_mode=None)
+    env = gym.wrappers.Autoreset(env)
+
     memory = ReplayBuffer()
+    mu, mu_t = MuNet(), MuNet()
+    q, q_t   = QNet(), QNet()
+    mu_t.load_state_dict(mu.state_dict())
+    q_t.load_state_dict(q.state_dict())
+    mu_opt = optim.Adam(mu.parameters(), lr=lr_mu)
+    q_opt  = optim.Adam(q.parameters(),  lr=lr_q)
+    noise  = OrnsteinUhlenbeckNoise(mu=np.zeros(1))
 
-    q, q_target = QNet(), QNet()
-    q_target.load_state_dict(q.state_dict())
-    mu, mu_target = MuNet(), MuNet()
-    mu_target.load_state_dict(mu.state_dict())
+    # 得分曲线窗口
+    plt.ion()
+    fig, ax = plt.subplots(figsize=(6,4))
+    ax.set_xlabel('episode'); ax.set_ylabel('score'); ax.grid(True)
+    line_raw,  = ax.plot([], [], alpha=0.3, color='purple', label='raw')
+    line_smooth, = ax.plot([], [], lw=2, color='C0', label=f'smooth({SMOOTH_WIN})')
+    ax.legend()
+    raw_scores = []
 
-    score = 0.0
-    print_interval = 20
-
-    mu_optimizer = optim.Adam(mu.parameters(), lr=lr_mu)
-    q_optimizer  = optim.Adam(q.parameters(), lr=lr_q)
-    ou_noise = OrnsteinUhlenbeckNoise(mu=np.zeros(1))
+    renderer = None   # ✅ 初始不建窗口
 
     for n_epi in range(10000):
         s, _ = env.reset()
-        done = False
+        episode_r = 0
+        for t in range(200):
+            a = mu(torch.from_numpy(s).float()).item() + noise()[0]
+            s_p, r, ter, tru, _ = env.step(np.array([a], dtype=np.float32))
+            memory.put((s, a, r/100.0, s_p, ter or tru))
+            episode_r += r
+            s = s_p
 
-        count = 0
-        while count < 200 and not done:
-            a = mu(torch.from_numpy(s).float()) 
-            a = a.item() + ou_noise()[0]
-            s_prime, r, done, truncated, info = env.step([a])
-            memory.put((s,a,r/100.0,s_prime,done))
-            score +=r
-            s = s_prime
-            count += 1
-                
-        if memory.size()>2000:
-            for i in range(10):
-                train(mu, mu_target, q, q_target, memory, q_optimizer, mu_optimizer)
-                soft_update(mu, mu_target)
-                soft_update(q,  q_target)
-        
-        if n_epi%print_interval==0 and n_epi!=0:
-            print("# of episode :{}, avg score : {:.1f}".format(n_epi, score/print_interval))
-            score = 0.0
+            # ✅ 只在需要时刷新物理窗口
+            if renderer is not None:
+                renderer.update(s)
+                renderer.refresh()
+
+            if ter or tru:
+                break
+
+        raw_scores.append(episode_r)
+
+        # 得分曲线刷新
+        x = np.arange(1, len(raw_scores)+1)
+        line_raw.set_data(x, raw_scores)
+        smooth = [np.mean(raw_scores[max(0, i-SMOOTH_WIN+1):i+1]) for i in range(len(raw_scores))]
+        line_smooth.set_data(x, smooth)
+        ax.set_xlim(0, len(raw_scores)+50)
+        ax.set_ylim(min(raw_scores)-100, max(smooth)+100)
+        plt.pause(0.001)
+
+        # ✅ 按需创建/销毁物理窗口
+        if n_epi % SHOW_PHY_EVERY == 0:
+            if renderer is None:
+                renderer = RenderStub()
+        else:
+            if renderer is not None:
+                renderer.close()
+                renderer = None
+
+        if memory.size() > 2000:
+            for _ in range(10):
+                train(mu, mu_t, q, q_t, memory, q_opt, mu_opt)
+                soft_update(mu, mu_t); soft_update(q, q_t)
+
+        if n_epi % 20 == 0 and n_epi:
+            print(f'episode {n_epi},  avg score(20): {np.mean(raw_scores[-20:]):.1f}')
 
     env.close()
+    if renderer is not None:
+        renderer.close()
+    plt.ioff(); plt.show()
 
 if __name__ == '__main__':
     main()

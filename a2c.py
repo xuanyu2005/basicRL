@@ -1,4 +1,5 @@
-import gym
+# a2c_gymnasium_liveplot.py
+import gymnasium as gym
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -6,182 +7,217 @@ import torch.optim as optim
 from torch.distributions import Categorical
 import torch.multiprocessing as mp
 import numpy as np
+import matplotlib.pyplot as plt
+from collections import deque
 
-# Hyperparameters
-n_train_processes = 3
-learning_rate = 0.0002
+# ----------------超参数----------------
+n_train_processes = 5
+learning_rate = 2e-4
 update_interval = 5
 gamma = 0.98
-max_train_steps = 60000
-PRINT_INTERVAL = update_interval * 100
+max_train_steps = 500000
+PRINT_INTERVAL = update_interval * 10
+PLOT_SMOOTH_LEN = 20          # 滑动平均窗口
+# -------------------------------------
 
 class ActorCritic(nn.Module):
     def __init__(self):
-        super(ActorCritic, self).__init__()
-        self.fc1 = nn.Linear(4, 256)
-        self.fc_pi = nn.Linear(256, 2)
-        self.fc_v = nn.Linear(256, 1)
+        super().__init__()
+        self.fc = nn.Linear(4, 256)
+        self.pi = nn.Linear(256, 2)
+        self.v  = nn.Linear(256, 1)
 
-    def pi(self, x, softmax_dim=1):
-        x = F.relu(self.fc1(x))
-        x = self.fc_pi(x)
-        prob = F.softmax(x, dim=softmax_dim)
-        return prob
+    def policy(self, x, dim=1):
+        return F.softmax(self.pi(F.relu(self.fc(x))), dim=dim)
 
-    def v(self, x):
-        x = F.relu(self.fc1(x))
-        v = self.fc_v(x)
-        return v
+    def value(self, x):
+        return self.v(F.relu(self.fc(x)))
 
-def worker(worker_id, master_end, worker_end):
-    master_end.close()  # Forbid worker to use the master end for messaging
+
+# ----------------子进程----------------
+def worker(rank, master_end, worker_end):
+    master_end.close()
     env = gym.make('CartPole-v1')
-    env.seed(worker_id)
-
     while True:
         cmd, data = worker_end.recv()
         if cmd == 'step':
-            ob, reward, done, info = env.step(data)
+            obs, r, term, trunc, info = env.step(data)
+            done = term or trunc
             if done:
-                ob = env.reset()
-            worker_end.send((ob, reward, done, info))
+                obs, _ = env.reset(seed=rank)
+            worker_end.send((obs, r, done, info))
         elif cmd == 'reset':
-            ob = env.reset()
-            worker_end.send(ob)
-        elif cmd == 'reset_task':
-            ob = env.reset_task()
-            worker_end.send(ob)
+            obs, _ = env.reset(seed=rank)
+            worker_end.send(obs)
         elif cmd == 'close':
             worker_end.close()
             break
-        elif cmd == 'get_spaces':
-            worker_end.send((env.observation_space, env.action_space))
         else:
             raise NotImplementedError
 
+
+# --------------并行环境管理器--------------
 class ParallelEnv:
-    def __init__(self, n_train_processes):
-        self.nenvs = n_train_processes
-        self.waiting = False
+    def __init__(self, n):
+        self.n = n
         self.closed = False
-        self.workers = list()
+        self.waiting = False
+        self.workers = []
+        master_ends, worker_ends = zip(*[mp.Pipe() for _ in range(n)])
+        self.master_ends = master_ends
 
-        master_ends, worker_ends = zip(*[mp.Pipe() for _ in range(self.nenvs)])
-        self.master_ends, self.worker_ends = master_ends, worker_ends
-
-        for worker_id, (master_end, worker_end) in enumerate(zip(master_ends, worker_ends)):
-            p = mp.Process(target=worker,
-                           args=(worker_id, master_end, worker_end))
-            p.daemon = True
+        for rank, (me, we) in enumerate(zip(master_ends, worker_ends)):
+            p = mp.Process(target=worker, args=(rank, me, we), daemon=True)
             p.start()
             self.workers.append(p)
-
-        # Forbid master to use the worker end for messaging
-        for worker_end in worker_ends:
-            worker_end.close()
+            we.close()
 
     def step_async(self, actions):
-        for master_end, action in zip(self.master_ends, actions):
-            master_end.send(('step', action))
+        for me, a in zip(self.master_ends, actions):
+            me.send(('step', a))
         self.waiting = True
 
     def step_wait(self):
-        results = [master_end.recv() for master_end in self.master_ends]
+        results = [me.recv() for me in self.master_ends]
         self.waiting = False
-        obs, rews, dones, infos = zip(*results)
-        return np.stack(obs), np.stack(rews), np.stack(dones), infos
+        obs, rew, done, info = zip(*results)
+        return np.stack(obs), np.stack(rew), np.stack(done), info
 
     def reset(self):
-        for master_end in self.master_ends:
-            master_end.send(('reset', None))
-        return np.stack([master_end.recv() for master_end in self.master_ends])
+        for me in self.master_ends:
+            me.send(('reset', None))
+        return np.stack([me.recv() for me in self.master_ends])
 
     def step(self, actions):
         self.step_async(actions)
         return self.step_wait()
 
-    def close(self):  # For clean up resources
+    def close(self):
         if self.closed:
             return
         if self.waiting:
-            [master_end.recv() for master_end in self.master_ends]
-        for master_end in self.master_ends:
-            master_end.send(('close', None))
-        for worker in self.workers:
-            worker.join()
-            self.closed = True
+            self.step_wait()
+        for me in self.master_ends:
+            me.send(('close', None))
+        for w in self.workers:
+            w.join()
+        self.closed = True
 
+
+# ----------------评估----------------
+@torch.no_grad()
 def test(step_idx, model):
     env = gym.make('CartPole-v1')
     score = 0.0
-    done = False
-    num_test = 10
-
-    for _ in range(num_test):
-        s = env.reset()
-        while not done:
-            prob = model.pi(torch.from_numpy(s).float(), softmax_dim=0)
-            a = Categorical(prob).sample().numpy()
-            s_prime, r, done, info = env.step(a)
-            s = s_prime
-            score += r
+    num_ep = 10
+    for _ in range(num_ep):
+        obs, _ = env.reset()
         done = False
-    print(f"Step # :{step_idx}, avg score : {score/num_test:.1f}")
-
+        while not done:
+            prob = model.policy(torch.tensor(obs, dtype=torch.float32), dim=0)
+            a = int(Categorical(prob).sample().item())
+            obs, r, term, trunc, _ = env.step(a)
+            done = term or trunc
+            score += r
     env.close()
+    avg_score = score / num_ep
+    print(f'Step {step_idx:>6} | avg score {avg_score:.1f}')
+    return avg_score
+
+
+# ----------------实时画图----------------
+class LivePlot:
+    def __init__(self, smooth_window=PLOT_SMOOTH_LEN):
+        self.x, self.y = [], []
+        self.win = smooth_window
+        plt.ion()
+        self.fig, self.ax = plt.subplots(figsize=(6, 4))
+        self.l_raw, = self.ax.plot([], [], label='raw score')
+        self.l_smooth, = self.ax.plot([], [], label=f'smooth (win={self.win})')
+        self.ax.set_xlabel('Training step')
+        self.ax.set_ylabel('Average score')
+        self.ax.legend()
+        self.ax.grid(True)
+
+    def update(self, step, score):
+        self.x.append(step)
+        self.y.append(score)
+        self.l_raw.set_data(self.x, self.y)
+
+        if len(self.y) >= self.win:
+            smooth = np.convolve(self.y, np.ones(self.win)/self.win, mode='valid')
+            self.l_smooth.set_data(self.x[self.win-1:], smooth)
+
+        self.ax.relim()
+        self.ax.autoscale_view()
+        self.fig.canvas.draw()
+        self.fig.canvas.flush_events()
+
+    def close(self):
+        plt.ioff()
+        plt.show()
+
 
 def compute_target(v_final, r_lst, mask_lst):
     G = v_final.reshape(-1)
-    td_target = list()
-
+    td_target = []
     for r, mask in zip(r_lst[::-1], mask_lst[::-1]):
         G = r + gamma * G * mask
         td_target.append(G)
+    return torch.tensor(td_target[::-1], dtype=torch.float32)
 
-    return torch.tensor(td_target[::-1]).float()
 
-if __name__ == '__main__':
+def main():
+    mp.set_start_method('spawn', force=True)
     envs = ParallelEnv(n_train_processes)
-
     model = ActorCritic()
     optimizer = optim.Adam(model.parameters(), lr=learning_rate)
 
-    step_idx = 0
+    plotter = LivePlot()
     s = envs.reset()
+    step_idx = 0
+
     while step_idx < max_train_steps:
-        s_lst, a_lst, r_lst, mask_lst = list(), list(), list(), list()
+        s_lst, a_lst, r_lst, mask_lst = [], [], [], []
         for _ in range(update_interval):
-            prob = model.pi(torch.from_numpy(s).float())
+            prob = model.policy(torch.tensor(s, dtype=torch.float32))
             a = Categorical(prob).sample().numpy()
-            s_prime, r, done, info = envs.step(a)
+            s_prime, r, done, _ = envs.step(a)
 
             s_lst.append(s)
             a_lst.append(a)
-            r_lst.append(r/100.0)
+            r_lst.append(r / 100.0)
             mask_lst.append(1 - done)
 
             s = s_prime
             step_idx += 1
 
-        s_final = torch.from_numpy(s_prime).float()
-        v_final = model.v(s_final).detach().clone().numpy()
+        s_final = torch.tensor(s, dtype=torch.float32)
+        with torch.no_grad():
+            v_final = model.value(s_final).squeeze(-1).numpy()
         td_target = compute_target(v_final, r_lst, mask_lst)
 
-        td_target_vec = td_target.reshape(-1)
-        s_vec = torch.tensor(s_lst).float().reshape(-1, 4)  # 4 == Dimension of state
-        a_vec = torch.tensor(a_lst).reshape(-1).unsqueeze(1)
-        advantage = td_target_vec - model.v(s_vec).reshape(-1)
+        s_vec = torch.tensor(np.concatenate(s_lst), dtype=torch.float32)
+        a_vec = torch.tensor(np.concatenate(a_lst), dtype=torch.int64).unsqueeze(1)
+        td_vec = td_target.reshape(-1)
+        advantage = td_vec - model.value(s_vec).squeeze(-1)
 
-        pi = model.pi(s_vec, softmax_dim=1)
-        pi_a = pi.gather(1, a_vec).reshape(-1)
-        loss = -(torch.log(pi_a) * advantage.detach()).mean() +\
-            F.smooth_l1_loss(model.v(s_vec).reshape(-1), td_target_vec)
+        pi = model.policy(s_vec, dim=1)
+        pi_a = pi.gather(1, a_vec).squeeze(-1)
+        loss = -(torch.log(pi_a) * advantage.detach()).mean() + \
+               F.smooth_l1_loss(model.value(s_vec).squeeze(-1), td_vec)
 
         optimizer.zero_grad()
         loss.backward()
         optimizer.step()
 
         if step_idx % PRINT_INTERVAL == 0:
-            test(step_idx, model)
+            avg_score = test(step_idx, model)
+            plotter.update(step_idx, avg_score)
 
     envs.close()
+    plotter.close()
+
+
+if __name__ == '__main__':
+    main()

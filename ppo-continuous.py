@@ -1,18 +1,20 @@
-import gym
+import gymnasium as gym
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 from torch.distributions import Normal
+import matplotlib.pyplot as plt
+import numpy as np
 
-#Hyperparameters
-learning_rate  = 0.0003
-gamma           = 0.9
-lmbda           = 0.9
-eps_clip        = 0.2
-K_epoch         = 10
-rollout_len    = 3
-buffer_size    = 10
+# Hyperparameters
+learning_rate = 0.00003
+gamma = 0.9
+lmbda = 0.9
+eps_clip = 0.2
+K_epoch = 10
+rollout_len = 5 #每次采样时的步数
+buffer_size = 10
 minibatch_size = 32
 
 class PPO(nn.Module):
@@ -20,16 +22,16 @@ class PPO(nn.Module):
         super(PPO, self).__init__()
         self.data = []
         
-        self.fc1   = nn.Linear(3,128)
-        self.fc_mu = nn.Linear(128,1)
-        self.fc_std  = nn.Linear(128,1)
-        self.fc_v = nn.Linear(128,1)
+        self.fc1 = nn.Linear(3, 128)
+        self.fc_mu = nn.Linear(128, 1)
+        self.fc_std = nn.Linear(128, 1)
+        self.fc_v = nn.Linear(128, 1)
         self.optimizer = optim.Adam(self.parameters(), lr=learning_rate)
         self.optimization_step = 0
 
-    def pi(self, x, softmax_dim = 0):
+    def pi(self, x, softmax_dim=0):
         x = F.relu(self.fc1(x))
-        mu = 2.0*torch.tanh(self.fc_mu(x))
+        mu = 2.0 * torch.tanh(self.fc_mu(x))
         std = F.softplus(self.fc_std(x))
         return mu, std
     
@@ -119,13 +121,18 @@ class PPO(nn.Module):
                     nn.utils.clip_grad_norm_(self.parameters(), 1.0)
                     self.optimizer.step()
                     self.optimization_step += 1
-        
+
 def main():
     env = gym.make('Pendulum-v1')
     model = PPO()
     score = 0.0
     print_interval = 20
     rollout = []
+    scores = []  # 用于存储每个 episode 的 score
+    smoothed_scores = []  # 用于存储平滑后的 score
+    window_size = 100  # 平滑窗口大小
+    plt.ion()  # 打开交互模式
+    fig, ax = plt.subplots()  # 创建图形和坐标轴
 
     for n_epi in range(10000):
         s, _ = env.reset()
@@ -137,7 +144,8 @@ def main():
                 dist = Normal(mu, std)
                 a = dist.sample()
                 log_prob = dist.log_prob(a)
-                s_prime, r, done, truncated, info = env.step([a.item()])
+                s_prime, r, terminated, truncated, info = env.step([a.item()])
+                done = terminated or truncated
 
                 rollout.append((s, a, r/10.0, s_prime, log_prob.item(), done))
                 if len(rollout) == rollout_len:
@@ -150,10 +158,30 @@ def main():
 
             model.train_net()
 
-        if n_epi%print_interval==0 and n_epi!=0:
-            print("# of episode :{}, avg score : {:.1f}, optmization step: {}".format(n_epi, score/print_interval, model.optimization_step))
-            score = 0.0
+        scores.append(score)  # 将当前 episode 的 score 添加到列表中
+        score = 0.0
 
+        if n_epi % print_interval == 0 and n_epi != 0:
+            print("# of episode :{}, avg score : {:.1f}, optmization step: {}".format(n_epi, sum(scores[-print_interval:])/print_interval, model.optimization_step))
+
+        # 计算平滑后的 score
+        if len(scores) >= window_size:
+            smoothed_score = np.mean(scores[-window_size:])
+            smoothed_scores.append(smoothed_score)
+        else:
+            smoothed_scores.append(np.mean(scores))
+
+        # 绘制曲线
+        ax.clear()
+        ax.plot(scores, label='Score', alpha=0.5)
+        ax.plot(smoothed_scores, label='Smoothed Score', color='red')
+        ax.set_xlabel('Episode')
+        ax.set_ylabel('Score')
+        ax.legend()
+        plt.pause(0.01)
+
+    plt.ioff()  # 关闭交互模式
+    plt.show()  # 显示图形
     env.close()
 
 if __name__ == '__main__':
